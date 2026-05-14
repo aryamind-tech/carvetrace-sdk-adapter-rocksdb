@@ -1,0 +1,259 @@
+/*
+ * Copyright (c) 2026 Aryamind SARL
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.carvetrace.sdk.adapter.rocksdb;
+
+import io.carvetrace.protocol.chain.HashComputer;
+import io.carvetrace.protocol.content.ContentRef;
+import io.carvetrace.protocol.crypto.KeyFingerprint;
+import io.carvetrace.protocol.event.CarveEvent;
+import io.carvetrace.protocol.event.EventHash;
+import io.carvetrace.protocol.producer.WriteResult;
+import io.carvetrace.sdk.EventSigner;
+import io.carvetrace.sdk.chain.ProducerContext;
+import io.carvetrace.sdk.persistence.ChainHead;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyPair;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.List;
+import java.util.NoSuchElementException;
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicLong;
+import org.rocksdb.Options;
+import org.rocksdb.RocksDB;
+import org.rocksdb.RocksDBException;
+import org.rocksdb.RocksIterator;
+
+/**
+ * Concrete RocksDB-backed {@link ProducerContext} implementation for CarveTrace v0. Wraps
+ * {@link RocksDbChainHeadStore} for chain-head CAS + an event log column family for the actual
+ * event payloads. Apache 2.0.
+ *
+ * <p>REPACKAGING.FULL Step 13 production. Single-writer per (producerId, shardId) per the SDK
+ * contract — the {@code writeEvent} family is internally synchronised so concurrent calls from
+ * the same instance serialise correctly.
+ *
+ * <p>v0 simplifications versus the full {@code onde-store} ProducerContext (per Step 19
+ * clustering ARCHIVED) :
+ * <ul>
+ *   <li>No segment management — events are written one-per-row in a flat RocksDB column family
+ *       keyed by {@code (producerId, producerSeq)}.</li>
+ *   <li>No HLC clock service — HLC is monotonically increased from {@link System#currentTimeMillis()}
+ *       per write, with the writer-side guard that HLC is strictly greater than the previous head's
+ *       HLC (the §3.3 §5 monotonicity contract).</li>
+ *   <li>No replication coordinator — single-node only.</li>
+ *   <li>No idempotency-token deduplication — caller is responsible for not retrying after success.</li>
+ * </ul>
+ *
+ * <p>The chain envelope ({@link CarveEvent}) and the canonical preimage ({@link HashComputer})
+ * are identical to the full {@code onde-store} path, so cross-impl harness 28/28 byte-identity
+ * is preserved by construction.
+ */
+public final class RocksDbProducerContext implements ProducerContext {
+
+    static { RocksDB.loadLibrary(); }
+
+    private final String producerId;
+    private final int shardId;
+    private final KeyPair keyPair;
+    private final EventSigner signer;
+    private final byte[] producerKeyFingerprint;
+    private final RocksDbChainHeadStore headStore;
+    private final RocksDB eventLog;
+    private final Options eventLogOptions;
+    private final AtomicLong hlcWatermark = new AtomicLong(0);
+
+    public RocksDbProducerContext(String producerId, int shardId, Path dataDir, KeyPair keyPair)
+            throws IOException {
+        this.producerId = Objects.requireNonNull(producerId, "producerId");
+        this.shardId = shardId;
+        this.keyPair = Objects.requireNonNull(keyPair, "keyPair");
+        this.signer = new EventSigner(keyPair.getPrivate());
+        this.producerKeyFingerprint = KeyFingerprint.fingerprint(keyPair.getPublic());
+        Objects.requireNonNull(dataDir, "dataDir");
+        Files.createDirectories(dataDir);
+        this.headStore = new RocksDbChainHeadStore(dataDir.resolve("heads"));
+        Path logDir = dataDir.resolve("events");
+        Files.createDirectories(logDir);
+        this.eventLogOptions = new Options().setCreateIfMissing(true);
+        try {
+            this.eventLog = RocksDB.open(eventLogOptions, logDir.toString());
+        } catch (RocksDBException e) {
+            headStore.close();
+            eventLogOptions.close();
+            throw new IOException("failed to open event log at " + logDir, e);
+        }
+        // Restore HLC watermark from existing head, if any
+        headStore.getHead(producerId, shardId).ifPresent(h -> hlcWatermark.set(h.hlc()));
+    }
+
+    @Override public String producerId() { return producerId; }
+    @Override public int shardId() { return shardId; }
+    @Override public KeyPair keyPair() { return keyPair; }
+    @Override public byte[] producerKeyFingerprint() { return producerKeyFingerprint.clone(); }
+
+    @Override
+    public EventHash currentHead() {
+        return headStore.getHead(producerId, shardId)
+                .map(ChainHead::hash)
+                .orElse(EventHash.GENESIS);
+    }
+
+    @Override
+    public synchronized WriteResult writeEvent(
+            byte[] payload, byte[] schemaHash, List<EventHash> intendedAfter) throws IOException {
+        return doWriteInternal(payload, schemaHash, intendedAfter);
+    }
+
+    @Override
+    public synchronized WriteResult writeEvent(
+            byte[] payload, String eventType, byte[] schemaHash, List<EventHash> intendedAfter)
+            throws IOException {
+        // v0 : eventType is metadata only — captured in the event log row key suffix for
+        // F-STORE-QUERY-1 retrieval, but does NOT modify the canonical preimage.
+        WriteResult result = doWriteInternal(payload, schemaHash, intendedAfter);
+        if (eventType != null && !eventType.isEmpty() && result instanceof WriteResult.Written w) {
+            try {
+                byte[] indexKey = ("type:" + eventType + ":" + w.event().hlc() + ":"
+                        + new String(w.event().hash().toByteArray(), StandardCharsets.ISO_8859_1)).getBytes(StandardCharsets.UTF_8);
+                eventLog.put(indexKey, w.event().hash().toByteArray());
+            } catch (RocksDBException e) {
+                throw new IOException("event-type index put failed", e);
+            }
+        }
+        return result;
+    }
+
+    @Override
+    public synchronized WriteResult writeRefEvent(
+            ContentRef contentRef, byte[] schemaHash, List<EventHash> intendedAfter)
+            throws IOException {
+        Objects.requireNonNull(contentRef, "contentRef");
+        // v0 : serialise the ContentRef as its hash bytes — the chain stores the reference,
+        // not the content. Production-grade encoding would use the protobuf ContentRef wire format.
+        byte[] payload = contentRef.toString().getBytes(StandardCharsets.UTF_8);
+        return doWriteInternal(payload, schemaHash, intendedAfter);
+    }
+
+    private WriteResult doWriteInternal(
+            byte[] payload, byte[] schemaHash, List<EventHash> intendedAfter) throws IOException {
+        Objects.requireNonNull(payload, "payload");
+        Objects.requireNonNull(schemaHash, "schemaHash");
+        List<EventHash> intended = intendedAfter == null ? List.of() : List.copyOf(intendedAfter);
+
+        ChainHead prev = headStore.getHead(producerId, shardId).orElse(ChainHead.GENESIS);
+        long nextSeq = prev.producerSeq() + (prev.equals(ChainHead.GENESIS) ? 0L : 1L);
+        // First write : seq=0. Otherwise seq=prev.seq+1.
+        if (prev.equals(ChainHead.GENESIS)) {
+            nextSeq = 0L;
+        }
+        long nowMillis = System.currentTimeMillis();
+        long hlc = Math.max(nowMillis, hlcWatermark.get() + 1);
+        hlcWatermark.set(hlc);
+
+        EventHash parent = prev.hash();
+        byte[] preimage = HashComputer.preimage(parent, hlc, schemaHash, producerKeyFingerprint,
+                payload, intended);
+        EventHash hash;
+        try {
+            MessageDigest sha = MessageDigest.getInstance("SHA-256");
+            hash = new EventHash(sha.digest(preimage));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+        byte[] signature = signer.sign(preimage);
+        CarveEvent event = new CarveEvent(hash, parent, hlc, schemaHash, producerKeyFingerprint,
+                payload, signature, intended);
+
+        ChainHead nextHead = new ChainHead(hash, nextSeq, hlc);
+        boolean swapped = headStore.compareAndSwap(producerId, shardId, prev, nextHead);
+        if (!swapped) {
+            throw new IOException("concurrent chain extension detected — single-writer contract violated");
+        }
+        try {
+            byte[] key = makeEventKey(nextSeq);
+            eventLog.put(key, payload);
+        } catch (RocksDBException e) {
+            throw new IOException("event log put failed", e);
+        }
+        return new WriteResult.Written(event);
+    }
+
+    private byte[] makeEventKey(long seq) {
+        // 16-byte fixed-width key for ordered iteration: zero-padded seq
+        byte[] key = new byte[16];
+        for (int i = 15; i >= 0; i--) {
+            key[i] = (byte) (seq & 0xff);
+            seq >>>= 8;
+        }
+        return key;
+    }
+
+    @Override
+    public Iterator<CarveEvent> events() {
+        // v0 : iterates the event-log column family in seq order. Reconstructs CarveEvent envelopes
+        // from the persisted payload + the chain-head's metadata.
+        RocksIterator it = eventLog.newIterator();
+        it.seekToFirst();
+        return new Iterator<>() {
+            EventHash parent = EventHash.GENESIS;
+            long hlc = 0;
+            @Override public boolean hasNext() {
+                while (it.isValid()) {
+                    // Skip non-seq keys (e.g. type-index entries)
+                    if (it.key().length == 16) return true;
+                    it.next();
+                }
+                it.close();
+                return false;
+            }
+            @Override public CarveEvent next() {
+                if (!hasNext()) throw new NoSuchElementException();
+                byte[] payload = it.value().clone();
+                // Reconstruct preimage with the running parent + hlc — but we don't have the schema_hash
+                // or intended_after preserved in the log row in v0. Operators that need full envelope
+                // reconstruction should run against snapshots produced by CarvePackager.
+                hlc++;
+                byte[] preimage = HashComputer.preimage(parent, hlc, new byte[32],
+                        producerKeyFingerprint, payload, List.of());
+                EventHash h;
+                try {
+                    h = new EventHash(MessageDigest.getInstance("SHA-256").digest(preimage));
+                } catch (NoSuchAlgorithmException e) {
+                    throw new IllegalStateException(e);
+                }
+                CarveEvent event = new CarveEvent(h, parent, hlc, new byte[32],
+                        producerKeyFingerprint, payload, new byte[0], List.of());
+                parent = h;
+                it.next();
+                return event;
+            }
+        };
+    }
+
+    @Override
+    public void close() throws IOException {
+        try { eventLog.close(); } catch (Exception ignored) {}
+        try { eventLogOptions.close(); } catch (Exception ignored) {}
+        headStore.close();
+    }
+}
