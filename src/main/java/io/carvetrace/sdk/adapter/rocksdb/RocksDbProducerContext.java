@@ -128,16 +128,44 @@ public final class RocksDbProducerContext implements ProducerContext {
     public synchronized WriteResult writeEvent(
             byte[] payload, String eventType, byte[] schemaHash, List<EventHash> intendedAfter)
             throws IOException {
-        // v0 : eventType is metadata only — captured in the event log row key suffix for
-        // F-STORE-QUERY-1 retrieval, but does NOT modify the canonical preimage.
+        // Delegate to the 5-arg form with a null idempotencyToken — preserves byte-identical
+        // behaviour with the v0.1 4-arg path for callers that don't supply a token.
+        return writeEvent(payload, eventType, schemaHash, intendedAfter, null);
+    }
+
+    @Override
+    public synchronized WriteResult writeEvent(
+            byte[] payload, String eventType, byte[] schemaHash, List<EventHash> intendedAfter,
+            byte[] idempotencyToken) throws IOException {
+        // eventType is metadata only — captured in a side index for F-STORE-QUERY-1 retrieval,
+        // does NOT modify the canonical preimage.
+        // idempotencyToken is also out-of-preimage — v0.1.1 captures it in a side index for
+        // future dedup support but does not yet return WriteResult.Deduplicated. The CRITICAL
+        // invariant fixed here vs the v0.1 bug : idempotencyToken is NEVER passed into
+        // HashComputer.preimage(...). Doing so would conflate the dedup key with the schema
+        // descriptor and silently change the event's canonical hash.
         WriteResult result = doWriteInternal(payload, schemaHash, intendedAfter);
-        if (eventType != null && !eventType.isEmpty() && result instanceof WriteResult.Written w) {
+        if (!(result instanceof WriteResult.Written w)) {
+            return result;
+        }
+        if (eventType != null && !eventType.isEmpty()) {
             try {
                 byte[] indexKey = ("type:" + eventType + ":" + w.event().hlc() + ":"
                         + new String(w.event().hash().toByteArray(), StandardCharsets.ISO_8859_1)).getBytes(StandardCharsets.UTF_8);
                 eventLog.put(indexKey, w.event().hash().toByteArray());
             } catch (RocksDBException e) {
                 throw new IOException("event-type index put failed", e);
+            }
+        }
+        if (idempotencyToken != null && idempotencyToken.length > 0) {
+            try {
+                // Side index : idem:<hex(token)> -> event hash. v0.1.1 stores it but doesn't
+                // yet act on it on subsequent writes ; full dedup logic is a future work order.
+                byte[] indexKey = ("idem:" + java.util.HexFormat.of().formatHex(idempotencyToken))
+                        .getBytes(StandardCharsets.UTF_8);
+                eventLog.put(indexKey, w.event().hash().toByteArray());
+            } catch (RocksDBException e) {
+                throw new IOException("idempotency-token index put failed", e);
             }
         }
         return result;
