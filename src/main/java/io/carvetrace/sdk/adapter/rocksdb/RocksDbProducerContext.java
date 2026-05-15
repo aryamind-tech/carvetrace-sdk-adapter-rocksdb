@@ -38,6 +38,8 @@ import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 import org.rocksdb.Options;
 import org.rocksdb.RocksDB;
 import org.rocksdb.RocksDBException;
@@ -72,6 +74,8 @@ public final class RocksDbProducerContext implements ProducerContext {
 
     static { RocksDB.loadLibrary(); }
 
+    private static final Logger LOG = Logger.getLogger(RocksDbProducerContext.class.getName());
+
     private final String producerId;
     private final int shardId;
     private final KeyPair keyPair;
@@ -80,6 +84,10 @@ public final class RocksDbProducerContext implements ProducerContext {
     private final RocksDbChainHeadStore headStore;
     private final RocksDB eventLog;
     private final Options eventLogOptions;
+    /** v0.1.1 — full {@link CarveEvent} envelopes, keyed by 16-byte zero-padded seq.
+     *  Lives at {@code dataDir/envelopes/} alongside {@code heads/} and {@code events/}. */
+    private final RocksDB envelopeLog;
+    private final Options envelopeLogOptions;
     private final AtomicLong hlcWatermark = new AtomicLong(0);
 
     public RocksDbProducerContext(String producerId, int shardId, Path dataDir, KeyPair keyPair)
@@ -101,6 +109,21 @@ public final class RocksDbProducerContext implements ProducerContext {
             headStore.close();
             eventLogOptions.close();
             throw new IOException("failed to open event log at " + logDir, e);
+        }
+        // v0.1.1 envelope log — full CarveEvent persisted per write. Empty for stores migrated
+        // from v0.1 ; events() falls back to the synthetic-envelope path (with a warning) for
+        // those stores.
+        Path envDir = dataDir.resolve("envelopes");
+        Files.createDirectories(envDir);
+        this.envelopeLogOptions = new Options().setCreateIfMissing(true);
+        try {
+            this.envelopeLog = RocksDB.open(envelopeLogOptions, envDir.toString());
+        } catch (RocksDBException e) {
+            try { eventLog.close(); } catch (Exception ignored) {}
+            eventLogOptions.close();
+            envelopeLogOptions.close();
+            headStore.close();
+            throw new IOException("failed to open envelope log at " + envDir, e);
         }
         // Restore HLC watermark from existing head, if any
         headStore.getHead(producerId, shardId).ifPresent(h -> hlcWatermark.set(h.hlc()));
@@ -220,6 +243,9 @@ public final class RocksDbProducerContext implements ProducerContext {
         try {
             byte[] key = makeEventKey(nextSeq);
             eventLog.put(key, payload);
+            // v0.1.1 — also persist the FULL envelope so events() can replay real
+            // (hash, signature, schemaHash, hlc, intendedAfter) instead of fabricating them.
+            envelopeLog.put(key, CarveEventEnvelopeCodec.encode(event));
         } catch (RocksDBException e) {
             throw new IOException("event log put failed", e);
         }
@@ -238,8 +264,37 @@ public final class RocksDbProducerContext implements ProducerContext {
 
     @Override
     public Iterator<CarveEvent> events() {
-        // v0 : iterates the event-log column family in seq order. Reconstructs CarveEvent envelopes
-        // from the persisted payload + the chain-head's metadata.
+        // v0.1.1 : prefer the envelope log (full real CarveEvent envelopes). If empty (i.e. data
+        // was written by v0.1 code that never populated the envelope CF), fall back to the
+        // synthetic-envelope path with a one-shot warning so operators know the returned hashes /
+        // signatures are NOT the originally-signed ones.
+        if (hasEnvelopes()) {
+            RocksIterator it = envelopeLog.newIterator();
+            it.seekToFirst();
+            return new Iterator<>() {
+                @Override public boolean hasNext() {
+                    if (it.isValid()) return true;
+                    it.close();
+                    return false;
+                }
+                @Override public CarveEvent next() {
+                    if (!hasNext()) throw new NoSuchElementException();
+                    byte[] envelopeBytes = it.value().clone();
+                    CarveEvent event = CarveEventEnvelopeCodec.decode(envelopeBytes);
+                    it.next();
+                    return event;
+                }
+            };
+        }
+        // Legacy / back-compat path : envelope log empty. Reconstruct synthetic envelopes from
+        // payload-only rows. Real fields (real hash, signature, hlc, schemaHash, intendedAfter)
+        // are NOT recoverable here ; callers MUST treat the returned events as payload-only.
+        LOG.log(Level.WARNING,
+                "RocksDbProducerContext.events() : envelope log at dataDir/envelopes/ is empty;"
+                        + " falling back to v0.1 synthetic-envelope replay. Returned event hashes,"
+                        + " signatures, schemaHashes, intendedAfter, and HLCs are NOT the originally"
+                        + " signed values. Run any new write through this v0.1.1 ProducerContext to"
+                        + " start populating the envelope log.");
         RocksIterator it = eventLog.newIterator();
         it.seekToFirst();
         return new Iterator<>() {
@@ -247,7 +302,7 @@ public final class RocksDbProducerContext implements ProducerContext {
             long hlc = 0;
             @Override public boolean hasNext() {
                 while (it.isValid()) {
-                    // Skip non-seq keys (e.g. type-index entries)
+                    // Skip non-seq keys (e.g. type-index, idem-index entries)
                     if (it.key().length == 16) return true;
                     it.next();
                 }
@@ -257,9 +312,6 @@ public final class RocksDbProducerContext implements ProducerContext {
             @Override public CarveEvent next() {
                 if (!hasNext()) throw new NoSuchElementException();
                 byte[] payload = it.value().clone();
-                // Reconstruct preimage with the running parent + hlc — but we don't have the schema_hash
-                // or intended_after preserved in the log row in v0. Operators that need full envelope
-                // reconstruction should run against snapshots produced by CarvePackager.
                 hlc++;
                 byte[] preimage = HashComputer.preimage(parent, hlc, new byte[32],
                         producerKeyFingerprint, payload, List.of());
@@ -278,8 +330,17 @@ public final class RocksDbProducerContext implements ProducerContext {
         };
     }
 
+    private boolean hasEnvelopes() {
+        try (RocksIterator probe = envelopeLog.newIterator()) {
+            probe.seekToFirst();
+            return probe.isValid();
+        }
+    }
+
     @Override
     public void close() throws IOException {
+        try { envelopeLog.close(); } catch (Exception ignored) {}
+        try { envelopeLogOptions.close(); } catch (Exception ignored) {}
         try { eventLog.close(); } catch (Exception ignored) {}
         try { eventLogOptions.close(); } catch (Exception ignored) {}
         headStore.close();
