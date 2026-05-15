@@ -173,8 +173,14 @@ public final class RocksDbProducerContext implements ProducerContext {
         }
         if (eventType != null && !eventType.isEmpty()) {
             try {
+                // v0.1.2 — encode the binary hash as plain hex (Issue 12.5 fix). The v0.1
+                // path stuffed raw 32-byte hash bytes through ISO_8859_1 → UTF-8 round-trip
+                // which produced unstable key bytes for any byte > 0x7F. Hex encoding is
+                // injective + UTF-8-safe + reproducible across runs. Reader supports both
+                // formats (see lookupHashByTypeIndex below).
                 byte[] indexKey = ("type:" + eventType + ":" + w.event().hlc() + ":"
-                        + new String(w.event().hash().toByteArray(), StandardCharsets.ISO_8859_1)).getBytes(StandardCharsets.UTF_8);
+                        + java.util.HexFormat.of().formatHex(w.event().hash().toByteArray()))
+                        .getBytes(StandardCharsets.UTF_8);
                 eventLog.put(indexKey, w.event().hash().toByteArray());
             } catch (RocksDBException e) {
                 throw new IOException("event-type index put failed", e);
