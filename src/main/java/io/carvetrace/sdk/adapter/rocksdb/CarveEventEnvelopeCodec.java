@@ -24,7 +24,7 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * Internal binary codec for persisting full {@link CarveEvent} envelopes in the
+ * Binary codec for persisting full {@link CarveEvent} envelopes in the
  * {@code dataDir/envelopes/} RocksDB. v0.1.1 storage format — single-party (mode {@code NONE})
  * only. Multi-party envelopes (REQUIRED_ALL, THRESHOLD) are out of scope for the v0 envelope-CF
  * storage and would throw at encode time.
@@ -46,17 +46,19 @@ import java.util.Objects;
  *   [intendedAfterCount * 32 bytes EventHash]
  * </pre>
  *
- * <p>Cross-impl harness invariant : this codec is INTERNAL to the Java adapter. The 28-fixture
- * harness covers the on-the-wire {@code .ctp} format (proto + CBOR), NOT this internal envelope
- * storage. Adding or evolving this codec does not affect harness fixtures.
+ * <p>Cross-impl harness invariant : this codec is INTERNAL to the Java adapter (NOT covered by
+ * the 28-fixture cross-impl harness, which targets the on-the-wire {@code .ctp} format). The
+ * codec is exposed as {@code public} so external readers like {@code RocksDbCarveDataReader}
+ * in {@code carvetrace-cli} can decode envelopes without going through {@link
+ * RocksDbProducerContext}.
  */
-final class CarveEventEnvelopeCodec {
+public final class CarveEventEnvelopeCodec {
 
-    static final byte VERSION = 1;
+    public static final byte VERSION = 1;
 
     private CarveEventEnvelopeCodec() {}
 
-    static byte[] encode(CarveEvent event) {
+    public static byte[] encode(CarveEvent event) {
         Objects.requireNonNull(event, "event");
         if (event.multiPartyMode() != MultiPartyMode.NONE) {
             throw new IllegalArgumentException(
@@ -86,7 +88,7 @@ final class CarveEventEnvelopeCodec {
         return buf.array();
     }
 
-    static CarveEvent decode(byte[] bytes) {
+    public static CarveEvent decode(byte[] bytes) {
         Objects.requireNonNull(bytes, "bytes");
         ByteBuffer buf = ByteBuffer.wrap(bytes);
         byte v = buf.get();
