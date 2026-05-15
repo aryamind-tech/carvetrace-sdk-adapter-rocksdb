@@ -34,6 +34,15 @@
             <version>9.0.0</version>
         </dependency>
         <dependency>
+            <!-- v0.2.1 — Micrometer instrumentation. Producer uses
+                 Metrics.globalRegistry which is a no-op until an
+                 application binds a real registry (e.g., Prometheus via
+                 Spring Boot auto-config). -->
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-core</artifactId>
+            <version>1.13.0</version>
+        </dependency>
+        <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>
             <version>5.10.2</version>

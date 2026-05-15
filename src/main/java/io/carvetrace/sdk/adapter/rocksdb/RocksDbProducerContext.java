@@ -24,6 +24,11 @@ import io.carvetrace.protocol.producer.WriteResult;
 import io.carvetrace.sdk.EventSigner;
 import io.carvetrace.sdk.chain.ProducerContext;
 import io.carvetrace.sdk.persistence.ChainHead;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Metrics;
+import io.micrometer.core.instrument.Timer;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
@@ -90,8 +95,25 @@ public final class RocksDbProducerContext implements ProducerContext {
     private final Options envelopeLogOptions;
     private final AtomicLong hlcWatermark = new AtomicLong(0);
 
+    // v0.2.1 — Micrometer instrumentation. Registered against Metrics.globalRegistry, which is a
+    // no-op until an application wires a real registry (e.g., via Spring Boot's Prometheus
+    // auto-config). Tagged with producer_id + shard_id so dashboards can break down per shard.
+    private final Counter eventsWrittenCounter;
+    private final Timer writeEventTimer;
+    private final Counter writeEventErrorsCounter;
+
     public RocksDbProducerContext(String producerId, int shardId, Path dataDir, KeyPair keyPair)
             throws IOException {
+        this(producerId, shardId, dataDir, keyPair, Metrics.globalRegistry);
+    }
+
+    /**
+     * v0.2.1 overload that takes an explicit {@link MeterRegistry}. Use this when the application
+     * has multiple isolated registries (composite registries, test fixtures, etc.). The
+     * 4-arg constructor delegates here with {@link Metrics#globalRegistry}.
+     */
+    public RocksDbProducerContext(String producerId, int shardId, Path dataDir, KeyPair keyPair,
+                                  MeterRegistry meterRegistry) throws IOException {
         this.producerId = Objects.requireNonNull(producerId, "producerId");
         this.shardId = shardId;
         this.keyPair = Objects.requireNonNull(keyPair, "keyPair");
@@ -127,6 +149,57 @@ public final class RocksDbProducerContext implements ProducerContext {
         }
         // Restore HLC watermark from existing head, if any
         headStore.getHead(producerId, shardId).ifPresent(h -> hlcWatermark.set(h.hlc()));
+
+        // v0.2.1 — Micrometer registrations. globalRegistry is a no-op until wired.
+        MeterRegistry registry = Objects.requireNonNull(meterRegistry, "meterRegistry");
+        String shardTag = String.valueOf(shardId);
+        this.eventsWrittenCounter = Counter.builder("carvetrace_events_written_total")
+                .description("Total events written to the chain log")
+                .tag("producer_id", producerId)
+                .tag("shard_id", shardTag)
+                .register(registry);
+        this.writeEventTimer = Timer.builder("carvetrace_writeEvent_duration_seconds")
+                .description("Latency of writeEvent (chain extension + RocksDB put)")
+                .tag("producer_id", producerId)
+                .tag("shard_id", shardTag)
+                .publishPercentileHistogram()
+                .register(registry);
+        this.writeEventErrorsCounter = Counter.builder("carvetrace_writeEvent_errors_total")
+                .description("Errors during writeEvent (IOException / RocksDB failure)")
+                .tag("producer_id", producerId)
+                .tag("shard_id", shardTag)
+                .register(registry);
+        // Chain-state gauges (polled by Micrometer at scrape time).
+        Gauge.builder("carvetrace_chain_seq_current", this,
+                        ctx -> (double) ctx.currentSeqOrMinusOne())
+                .description("Current chain head seq (genesis = -1)")
+                .tag("producer_id", producerId)
+                .tag("shard_id", shardTag)
+                .register(registry);
+        Gauge.builder("carvetrace_chain_size_bytes", this,
+                        ctx -> (double) ctx.estimateChainSizeBytes())
+                .description("Estimated RocksDB chain size in bytes")
+                .tag("producer_id", producerId)
+                .tag("shard_id", shardTag)
+                .register(registry);
+    }
+
+    /** v0.2.1 — gauge support for carvetrace_chain_seq_current. -1 for an empty chain. */
+    long currentSeqOrMinusOne() {
+        return headStore.getHead(producerId, shardId)
+                .map(ChainHead::producerSeq)
+                .orElse(-1L);
+    }
+
+    /** v0.2.1 — gauge support for carvetrace_chain_size_bytes. Estimates via RocksDB's
+     *  approximate-size API; falls back to 0 if the property isn't available. */
+    long estimateChainSizeBytes() {
+        try {
+            String value = eventLog.getProperty("rocksdb.total-sst-files-size");
+            return value == null ? 0L : Long.parseLong(value);
+        } catch (RocksDBException | NumberFormatException e) {
+            return 0L;
+        }
     }
 
     @Override public String producerId() { return producerId; }
@@ -212,6 +285,23 @@ public final class RocksDbProducerContext implements ProducerContext {
     }
 
     private WriteResult doWriteInternal(
+            byte[] payload, byte[] schemaHash, List<EventHash> intendedAfter) throws IOException {
+        // v0.2.1 — wrap the write path with a Timer.Sample so we record latency on both
+        // success and failure. Counters increment only after the operation classifies.
+        Timer.Sample sample = Timer.start();
+        try {
+            WriteResult result = doWriteInternalUntimed(payload, schemaHash, intendedAfter);
+            sample.stop(writeEventTimer);
+            eventsWrittenCounter.increment();
+            return result;
+        } catch (IOException | RuntimeException e) {
+            sample.stop(writeEventTimer);
+            writeEventErrorsCounter.increment();
+            throw e;
+        }
+    }
+
+    private WriteResult doWriteInternalUntimed(
             byte[] payload, byte[] schemaHash, List<EventHash> intendedAfter) throws IOException {
         Objects.requireNonNull(payload, "payload");
         Objects.requireNonNull(schemaHash, "schemaHash");
