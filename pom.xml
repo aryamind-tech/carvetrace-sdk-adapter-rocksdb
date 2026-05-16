@@ -22,6 +22,14 @@
         <carvetrace.version>0.1.0-SNAPSHOT</carvetrace.version>
     </properties>
 
+    <repositories>
+        <repository>
+            <id>github-carvetrace-sdk-java-core</id>
+            <url>https://maven.pkg.github.com/aryamind-tech/carvetrace-sdk-java-core</url>
+            <snapshots><enabled>true</enabled></snapshots>
+        </repository>
+    </repositories>
+
     <dependencies>
         <dependency>
             <groupId>ma.aryamind.carvetrace</groupId>
