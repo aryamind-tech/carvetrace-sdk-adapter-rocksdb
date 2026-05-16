@@ -2,12 +2,12 @@
  * Copyright (c) 2026 Aryamind SARL
  * Licensed under the Apache License, Version 2.0
  */
-package io.carvetrace.sdk.adapter.rocksdb;
+package com.carvetrace.sdk.adapter.rocksdb;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import io.carvetrace.protocol.event.CarveEvent;
+import com.carvetrace.protocol.event.CarveEvent;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.security.KeyPair;

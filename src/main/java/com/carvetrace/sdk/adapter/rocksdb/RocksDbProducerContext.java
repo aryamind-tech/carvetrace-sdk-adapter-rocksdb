@@ -13,17 +13,17 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package io.carvetrace.sdk.adapter.rocksdb;
+package com.carvetrace.sdk.adapter.rocksdb;
 
-import io.carvetrace.protocol.chain.HashComputer;
-import io.carvetrace.protocol.content.ContentRef;
-import io.carvetrace.protocol.crypto.KeyFingerprint;
-import io.carvetrace.protocol.event.CarveEvent;
-import io.carvetrace.protocol.event.EventHash;
-import io.carvetrace.protocol.producer.WriteResult;
-import io.carvetrace.sdk.EventSigner;
-import io.carvetrace.sdk.chain.ProducerContext;
-import io.carvetrace.sdk.persistence.ChainHead;
+import com.carvetrace.protocol.chain.HashComputer;
+import com.carvetrace.protocol.content.ContentRef;
+import com.carvetrace.protocol.crypto.KeyFingerprint;
+import com.carvetrace.protocol.event.CarveEvent;
+import com.carvetrace.protocol.event.EventHash;
+import com.carvetrace.protocol.producer.WriteResult;
+import com.carvetrace.sdk.EventSigner;
+import com.carvetrace.sdk.chain.ProducerContext;
+import com.carvetrace.sdk.persistence.ChainHead;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;

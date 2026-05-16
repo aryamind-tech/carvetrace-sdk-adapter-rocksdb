@@ -3,14 +3,14 @@
  *
  * Licensed under the Apache License, Version 2.0.
  */
-package io.carvetrace.sdk.adapter.rocksdb;
+package com.carvetrace.sdk.adapter.rocksdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import io.carvetrace.protocol.event.EventHash;
-import io.carvetrace.protocol.producer.WriteResult;
+import com.carvetrace.protocol.event.EventHash;
+import com.carvetrace.protocol.producer.WriteResult;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.Timer;

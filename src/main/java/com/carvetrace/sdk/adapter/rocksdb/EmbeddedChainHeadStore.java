@@ -8,11 +8,11 @@
  * Unauthorized copying, distribution, modification, or use of this
  * file, via any medium, is strictly prohibited.
  */
-package io.carvetrace.sdk.pro.persistence.internal;
+package com.carvetrace.sdk.pro.persistence.internal;
 
-import io.carvetrace.protocol.event.EventHash;
-import io.carvetrace.sdk.persistence.ChainHead;
-import io.carvetrace.sdk.persistence.ChainHeadStore;
+import com.carvetrace.protocol.event.EventHash;
+import com.carvetrace.sdk.persistence.ChainHead;
+import com.carvetrace.sdk.persistence.ChainHeadStore;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;

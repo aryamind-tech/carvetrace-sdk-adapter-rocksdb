@@ -13,11 +13,11 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package io.carvetrace.sdk.adapter.rocksdb;
+package com.carvetrace.sdk.adapter.rocksdb;
 
-import io.carvetrace.protocol.event.CarveEvent;
-import io.carvetrace.protocol.event.EventHash;
-import io.carvetrace.protocol.event.MultiPartyMode;
+import com.carvetrace.protocol.event.CarveEvent;
+import com.carvetrace.protocol.event.EventHash;
+import com.carvetrace.protocol.event.MultiPartyMode;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
