@@ -59,7 +59,7 @@ import org.rocksdb.RocksIterator;
  * contract — the {@code writeEvent} family is internally synchronised so concurrent calls from
  * the same instance serialise correctly.
  *
- * <p>v0 simplifications versus the full {@code onde-store} ProducerContext (per Step 19
+ * <p>v0 simplifications versus the full {@code carvetrace-store} ProducerContext (per Step 19
  * clustering ARCHIVED) :
  * <ul>
  *   <li>No segment management — events are written one-per-row in a flat RocksDB column family
@@ -72,7 +72,7 @@ import org.rocksdb.RocksIterator;
  * </ul>
  *
  * <p>The chain envelope ({@link CarveEvent}) and the canonical preimage ({@link HashComputer})
- * are identical to the full {@code onde-store} path, so cross-impl harness 28/28 byte-identity
+ * are identical to the full {@code carvetrace-store} path, so cross-impl harness 28/28 byte-identity
  * is preserved by construction.
  */
 public final class RocksDbProducerContext implements ProducerContext {

@@ -1,7 +1,7 @@
 /*
  * Copyright (c) 2026 Aryamind SARL. All rights reserved.
  *
- * This file is part of Onde commercial software.
+ * This file is part of Carvetrace commercial software.
  * Use is governed by the proprietary license at the repository root
  * (see LICENSE file). Commercial license terms apply.
  *
@@ -49,7 +49,7 @@ import org.rocksdb.WriteOptions;
  *   [40 .. 48)  int64 BE  — HLC
  * </pre>
  *
- * <p>Used in deployments where the producer is not connected to Onde Store. Atomicity comes from
+ * <p>Used in deployments where the producer is not connected to Carvetrace Store. Atomicity comes from
  * RocksDB's optimistic-transaction primitive — the same machinery the Store-backed implementation
  * uses, so the two implementations behave identically at the interface level.
  */
