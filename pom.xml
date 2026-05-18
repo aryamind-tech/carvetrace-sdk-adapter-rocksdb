@@ -7,7 +7,7 @@
 
     <groupId>com.carvetrace</groupId>
     <artifactId>carvetrace-sdk-adapter-rocksdb</artifactId>
-    <version>0.1.0-SNAPSHOT</version>
+    <version>0.3.0-SNAPSHOT</version>
     <packaging>jar</packaging>
 
     <name>CarveTrace SDK :: Adapter — RocksDB</name>
@@ -19,7 +19,7 @@
     <properties>
         <maven.compiler.release>21</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-        <carvetrace.version>0.1.0-SNAPSHOT</carvetrace.version>
+        <carvetrace.version>0.3.0-SNAPSHOT</carvetrace.version>
     </properties>
 
     <repositories>
