@@ -289,17 +289,23 @@ public final class RocksDbProducerContext implements ProducerContext {
 
     /**
      * Pre-write dedup-index lookup. Returns the previously-written event hash for this token, or
-     * {@code null} if the token has never been used. Reads from the same RocksDB instance the
-     * event payloads live in so the lookup sees writes that have been WAL-fsync'd (sync=true)
-     * during the prior {@code doWriteInternal} batch.
+     * {@code null} if the token has never been used OR if the recorded entry points at an event
+     * that is past the current chain head (F1 self-healing : crashed-write orphans are treated as
+     * not-found so the caller re-writes them).
      *
      * <p>Value format compatibility :
      * <ul>
-     *   <li>32 bytes  → legacy v0.4 entry written before TD-016 GC support. The value is the
+     *   <li>32 bytes — legacy v0.4 entry written before TD-016 GC support. The value is the
      *       event hash directly. Recognised on read but NOT eligible for GC (no known
-     *       creation time). Legacy entries leak slowly until rewritten.</li>
-     *   <li>40 bytes  → v0.4-hardening entry : {@code [8-byte-BE-hlc][32-byte-event-hash]}.
-     *       The hlc lets {@link #pruneIdemIndex} determine eligibility for GC.</li>
+     *       creation time). Pre-F1 ordering, so phantom-hash scenarios cannot arise (idem was
+     *       always atomic with payload in pre-F1 WriteBatch). Return as-is.</li>
+     *   <li>40 bytes — v0.4-hardening (H3) entry : {@code [8-byte-BE-hlc][32-byte-event-hash]}.
+     *       Pre-F1 ordering, no seq stored. Return hash as-is for the same reason as 32-byte.
+     *       Legacy entries age out via H3 {@link #pruneIdemIndex}.</li>
+     *   <li>48 bytes — F1-hardening entry : {@code [8-byte-BE-hlc][8-byte-BE-seq][32-byte-hash]}.
+     *       Post-F1 ordering. The {@code seq} lets us validate the entry is reachable from the
+     *       current chain head ; if {@code storedSeq > head.producerSeq()}, the entry is a
+     *       crashed-write orphan and we return null so the caller overwrites it cleanly.</li>
      * </ul>
      */
     private EventHash lookupIdemIndex(byte[] idempotencyToken) throws IOException {
@@ -310,18 +316,40 @@ public final class RocksDbProducerContext implements ProducerContext {
                 return null;
             }
             // 32-byte legacy value : the bytes ARE the event hash.
-            // 40-byte hardened value : skip the 8-byte HLC prefix.
             if (value.length == 32) {
                 return new EventHash(value);
             }
+            // 40-byte H3 hardened value : skip the 8-byte HLC prefix, no seq to validate.
             if (value.length == 40) {
                 byte[] hash = new byte[32];
                 System.arraycopy(value, 8, hash, 0, 32);
                 return new EventHash(hash);
             }
+            // 48-byte F1 hardened value : validate stored seq is reachable from head.
+            // This closes the phantom-hash scenario : a write that fsync'd payload+idem but
+            // crashed before head CAS leaves an idem entry with seq > head.producerSeq().
+            // Treating it as not-found makes the caller's retry re-write and overwrite the
+            // orphan cleanly, so the dedup gate never returns a hash unreachable from head.
+            if (value.length == 48) {
+                long storedSeq = 0L;
+                for (int i = 8; i < 16; i++) {
+                    storedSeq = (storedSeq << 8) | (value[i] & 0xff);
+                }
+                long headSeq =
+                        headStore.getHead(producerId, shardId)
+                                .map(ChainHead::producerSeq)
+                                .orElse(-1L);
+                if (storedSeq > headSeq) {
+                    // Orphan from a crashed write — caller should re-write and overwrite.
+                    return null;
+                }
+                byte[] hash = new byte[32];
+                System.arraycopy(value, 16, hash, 0, 32);
+                return new EventHash(hash);
+            }
             throw new IOException(
                     "idempotency-index value has unexpected length " + value.length
-                            + " (expected 32 legacy or 40 hardened) for key "
+                            + " (expected 32 legacy / 40 H3 / 48 F1) for key "
                             + new String(indexKey, StandardCharsets.UTF_8));
         } catch (RocksDBException e) {
             throw new IOException("idempotency-index lookup failed", e);
@@ -334,15 +362,23 @@ public final class RocksDbProducerContext implements ProducerContext {
                 .getBytes(StandardCharsets.UTF_8);
     }
 
-    /** Idem-index value : 8-byte BE HLC prefix + 32-byte event hash. New v0.4-hardening shape. */
-    private static byte[] idemIndexValue(long hlc, EventHash hash) {
-        byte[] v = new byte[40];
+    /**
+     * Idem-index value (F1 hardened) : 8-byte BE HLC + 8-byte BE seq + 32-byte event hash.
+     * The seq lets {@link #lookupIdemIndex} reject orphan entries past head — the F1
+     * self-healing contract that pairs with the reversed write ordering.
+     */
+    private static byte[] idemIndexValue(long hlc, long seq, EventHash hash) {
+        byte[] v = new byte[48];
         for (int i = 7; i >= 0; i--) {
             v[i] = (byte) (hlc & 0xff);
             hlc >>>= 8;
         }
+        for (int i = 15; i >= 8; i--) {
+            v[i] = (byte) (seq & 0xff);
+            seq >>>= 8;
+        }
         byte[] hashBytes = hash.toByteArray();
-        System.arraycopy(hashBytes, 0, v, 8, 32);
+        System.arraycopy(hashBytes, 0, v, 16, 32);
         return v;
     }
 
@@ -382,7 +418,9 @@ public final class RocksDbProducerContext implements ProducerContext {
                     break; // moved past the idem: prefix
                 }
                 byte[] value = it.value();
-                if (value.length == 40) {
+                // 40-byte H3 hardened OR 48-byte F1 hardened : both carry an 8-byte BE HLC
+                // at offset 0. Either is eligible for time-based GC.
+                if (value.length == 40 || value.length == 48) {
                     long entryHlc = 0;
                     for (int i = 0; i < 8; i++) {
                         entryHlc = (entryHlc << 8) | (value[i] & 0xff);
@@ -482,39 +520,58 @@ public final class RocksDbProducerContext implements ProducerContext {
         CarveEvent event = new CarveEvent(hash, parent, hlc, schemaHash, producerKeyFingerprint,
                 payload, signature, intended);
 
-        ChainHead nextHead = new ChainHead(hash, nextSeq, hlc);
-        boolean swapped = headStore.compareAndSwap(producerId, shardId, prev, nextHead);
-        if (!swapped) {
-            throw new IOException("concurrent chain extension detected — single-writer contract violated");
-        }
         byte[] key = makeEventKey(nextSeq);
-        // Atomic write of (event payload, idem-index entry) on the same RocksDB instance via
-        // a single WriteBatch. sync=true guarantees the WAL is fsync'd before this call returns —
-        // a process kill immediately after Written cannot leave the chain with an event-payload
-        // but no idem-index entry, which would let a redelivery slip through dedup at restart.
+        // F1 — write ordering REVERSED to close the TD-017 chain-head-vs-payload atomicity
+        // gap. Pre-F1 : head CAS first (sync=false), then WriteBatch payload+idem (sync=true),
+        // then envelope (sync=false). A crash between the CAS and WriteBatch left a dangling
+        // head pointing at a non-existent payload ; verifiers reject the chain.
+        //
+        // F1 ordering :
+        //   (1) WriteBatch payload + idem-index on eventLog  (sync=true)
+        //   (2) envelopeLog.put  (sync=true — was sync=false)
+        //   (3) headStore CAS  (sync=false, unchanged ; durability handled by self-heal)
+        //
+        // If a crash interrupts between (1)/(2) and (3), the head is still at prev. events/
+        // and envelopes/ may have an orphan at seq=nextSeq. The orphan is :
+        //   - INVISIBLE to events() readers (iterator bounded by head.producerSeq()).
+        //   - OVERWRITTEN by the next successful writeEvent at the same seq key.
+        //   - REJECTED by the dedup gate's lookupIdemIndex (48-byte idem value stores seq ;
+        //     lookup treats storedSeq > head.producerSeq() as not-found, so a retry with
+        //     the same token re-writes rather than returning the orphan's phantom hash).
+        // Self-healing chain. Preimage NOT touched — only the write ordering changes ; the
+        // chain head's content (hash + seq + hlc) and the payload bytes are unchanged.
         try (WriteBatch batch = new WriteBatch();
                 WriteOptions writeOpts = new WriteOptions().setSync(true)) {
             batch.put(key, payload);
             if (idempotencyToken != null && idempotencyToken.length > 0) {
-                // v0.4-hardening : value = [8-byte-BE-hlc][32-byte-hash] (40 bytes total).
-                // The hlc lets pruneIdemIndex GC entries older than the operator's retention
-                // window (TD-016). lookupIdemIndex transparently handles both 40-byte
-                // hardened and 32-byte legacy values, so this change is backwards-compatible.
-                batch.put(idemIndexKey(idempotencyToken), idemIndexValue(hlc, hash));
+                // F1 hardened : value = [8-byte-BE-hlc][8-byte-BE-seq][32-byte-hash] (48 bytes).
+                // The seq is what lookupIdemIndex validates against head for self-healing.
+                // lookupIdemIndex transparently handles 32-byte legacy, 40-byte H3-hardened,
+                // and 48-byte F1-hardened values — backwards-compatible across upgrades.
+                batch.put(idemIndexKey(idempotencyToken), idemIndexValue(hlc, nextSeq, hash));
             }
             eventLog.write(writeOpts, batch);
         } catch (RocksDBException e) {
             throw new IOException("event log write batch failed", e);
         }
-        // v0.1.1 — also persist the FULL envelope so events() can replay real
-        // (hash, signature, schemaHash, hlc, intendedAfter) instead of fabricating them.
-        // The envelope log is a SEPARATE RocksDB instance, so it cannot share the WriteBatch
-        // above. This is a best-effort durability for replay — if it fails, the chain still
-        // has the event payload and (if a token was supplied) the idem-index entry.
-        try {
-            envelopeLog.put(key, CarveEventEnvelopeCodec.encode(event));
+        // F1 — envelope put is now sync=true (was sync=false). A pre-F1 crash between the
+        // events WriteBatch and the envelope put would leave events/seq present but
+        // envelopes/seq missing ; events() then fell back to synthetic-replay whose hashes
+        // mismatched the originally-signed values. F1 sync ensures envelope durability
+        // matches the events WriteBatch — both visible to readers (after head CAS) or both
+        // absent (orphan, invisible).
+        try (WriteOptions envelopeOpts = new WriteOptions().setSync(true)) {
+            envelopeLog.put(envelopeOpts, key, CarveEventEnvelopeCodec.encode(event));
         } catch (RocksDBException e) {
             throw new IOException("envelope log put failed", e);
+        }
+        // F1 — head CAS happens LAST. If we crash before this, the orphan payload + envelope
+        // + idem-index entry at seq=nextSeq are invisible (events() bound by head, idem
+        // lookup seq-validates against head) and will be overwritten on the next write.
+        ChainHead nextHead = new ChainHead(hash, nextSeq, hlc);
+        boolean swapped = headStore.compareAndSwap(producerId, shardId, prev, nextHead);
+        if (!swapped) {
+            throw new IOException("concurrent chain extension detected — single-writer contract violated");
         }
         return new WriteResult.Written(event);
     }
@@ -531,6 +588,15 @@ public final class RocksDbProducerContext implements ProducerContext {
 
     @Override
     public Iterator<CarveEvent> events() {
+        // F1 — iteration is BOUNDED by head.producerSeq(). A transient orphan from a crashed
+        // write (payload+envelope present, head still at prev) sits at seq > head.producerSeq()
+        // and MUST NOT be returned to readers : it isn't part of the published chain and would
+        // contaminate verifier walks. The next successful write overwrites the orphan at the
+        // same seq key, restoring consistency.
+        final long maxSeq =
+                headStore.getHead(producerId, shardId)
+                        .map(ChainHead::producerSeq)
+                        .orElse(-1L); // -1 → empty chain → no events returned
         // v0.1.1 : prefer the envelope log (full real CarveEvent envelopes). If empty (i.e. data
         // was written by v0.1 code that never populated the envelope CF), fall back to the
         // synthetic-envelope path with a one-shot warning so operators know the returned hashes /
@@ -540,9 +606,19 @@ public final class RocksDbProducerContext implements ProducerContext {
             it.seekToFirst();
             return new Iterator<>() {
                 @Override public boolean hasNext() {
-                    if (it.isValid()) return true;
-                    it.close();
-                    return false;
+                    if (!it.isValid()) {
+                        it.close();
+                        return false;
+                    }
+                    // F1 bound : keys are makeEventKey(seq) ; sorted order is seq order.
+                    // Once we hit a key whose seq exceeds head.producerSeq(), no later key
+                    // can be in-range either, so we close out.
+                    long seq = parseSeqFromKey(it.key());
+                    if (seq > maxSeq) {
+                        it.close();
+                        return false;
+                    }
+                    return true;
                 }
                 @Override public CarveEvent next() {
                     if (!hasNext()) throw new NoSuchElementException();
@@ -570,7 +646,15 @@ public final class RocksDbProducerContext implements ProducerContext {
             @Override public boolean hasNext() {
                 while (it.isValid()) {
                     // Skip non-seq keys (e.g. type-index, idem-index entries)
-                    if (it.key().length == 16) return true;
+                    if (it.key().length == 16) {
+                        // F1 bound : same head-seq cap as the envelope path.
+                        long seq = parseSeqFromKey(it.key());
+                        if (seq > maxSeq) {
+                            it.close();
+                            return false;
+                        }
+                        return true;
+                    }
                     it.next();
                 }
                 it.close();
@@ -595,6 +679,16 @@ public final class RocksDbProducerContext implements ProducerContext {
                 return event;
             }
         };
+    }
+
+    /** Inverse of {@link #makeEventKey} — reads a 16-byte zero-padded BE seq key. */
+    private static long parseSeqFromKey(byte[] key) {
+        // makeEventKey writes the long into the low 8 bytes ; the high 8 are zero.
+        long seq = 0L;
+        for (int i = 8; i < 16; i++) {
+            seq = (seq << 8) | (key[i] & 0xff);
+        }
+        return seq;
     }
 
     private boolean hasEnvelopes() {

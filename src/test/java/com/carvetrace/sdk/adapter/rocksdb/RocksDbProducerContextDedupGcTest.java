@@ -53,7 +53,7 @@ class RocksDbProducerContextDedupGcTest {
     }
 
     @Test
-    void new_entries_use_40_byte_hardened_value(@TempDir Path tmp) throws IOException {
+    void new_entries_use_48_byte_F1_hardened_value(@TempDir Path tmp) throws IOException {
         byte[] token = new byte[] {0x11, 0x22};
         try (RocksDbProducerContext ctx =
                 new RocksDbProducerContext("payments", 0, tmp, keyPair)) {
@@ -66,13 +66,20 @@ class RocksDbProducerContextDedupGcTest {
                     .getBytes(StandardCharsets.UTF_8);
             byte[] value = db.get(indexKey);
             assertNotNull(value, "idem index entry missing");
-            assertEquals(40, value.length, "v0.4-hardening writes a 40-byte value");
+            // F1 hardened format : [8-byte-BE-hlc][8-byte-BE-seq][32-byte-event-hash]
+            assertEquals(48, value.length, "F1 hardening writes a 48-byte value");
             // First 8 bytes are the HLC (a positive 8-byte BE long, must be > 0).
             long hlc = 0;
             for (int i = 0; i < 8; i++) {
                 hlc = (hlc << 8) | (value[i] & 0xff);
             }
             assertEquals(true, hlc > 0, "HLC prefix should be a positive timestamp ; got " + hlc);
+            // Next 8 bytes are the seq. First write is seq=0.
+            long seq = 0;
+            for (int i = 8; i < 16; i++) {
+                seq = (seq << 8) | (value[i] & 0xff);
+            }
+            assertEquals(0L, seq, "first write is seq=0 ; F1 stores it for orphan-validation");
         } catch (org.rocksdb.RocksDBException e) {
             throw new IOException(e);
         }
