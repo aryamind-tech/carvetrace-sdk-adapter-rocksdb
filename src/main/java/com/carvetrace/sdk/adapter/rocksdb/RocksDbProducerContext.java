@@ -224,6 +224,11 @@ public final class RocksDbProducerContext implements ProducerContext {
     }
 
     @Override
+    public long currentSeq() {
+        return currentSeqOrMinusOne();
+    }
+
+    @Override
     public synchronized WriteResult writeEvent(
             byte[] payload, byte[] schemaHash, List<EventHash> intendedAfter) throws IOException {
         return doWriteInternal(payload, schemaHash, intendedAfter, null);
