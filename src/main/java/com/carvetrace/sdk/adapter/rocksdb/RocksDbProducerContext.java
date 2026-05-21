@@ -292,19 +292,133 @@ public final class RocksDbProducerContext implements ProducerContext {
      * {@code null} if the token has never been used. Reads from the same RocksDB instance the
      * event payloads live in so the lookup sees writes that have been WAL-fsync'd (sync=true)
      * during the prior {@code doWriteInternal} batch.
+     *
+     * <p>Value format compatibility :
+     * <ul>
+     *   <li>32 bytes  → legacy v0.4 entry written before TD-016 GC support. The value is the
+     *       event hash directly. Recognised on read but NOT eligible for GC (no known
+     *       creation time). Legacy entries leak slowly until rewritten.</li>
+     *   <li>40 bytes  → v0.4-hardening entry : {@code [8-byte-BE-hlc][32-byte-event-hash]}.
+     *       The hlc lets {@link #pruneIdemIndex} determine eligibility for GC.</li>
+     * </ul>
      */
     private EventHash lookupIdemIndex(byte[] idempotencyToken) throws IOException {
-        byte[] indexKey = ("idem:" + java.util.HexFormat.of().formatHex(idempotencyToken))
-                .getBytes(StandardCharsets.UTF_8);
+        byte[] indexKey = idemIndexKey(idempotencyToken);
         try {
             byte[] value = eventLog.get(indexKey);
             if (value == null) {
                 return null;
             }
-            return new EventHash(value);
+            // 32-byte legacy value : the bytes ARE the event hash.
+            // 40-byte hardened value : skip the 8-byte HLC prefix.
+            if (value.length == 32) {
+                return new EventHash(value);
+            }
+            if (value.length == 40) {
+                byte[] hash = new byte[32];
+                System.arraycopy(value, 8, hash, 0, 32);
+                return new EventHash(hash);
+            }
+            throw new IOException(
+                    "idempotency-index value has unexpected length " + value.length
+                            + " (expected 32 legacy or 40 hardened) for key "
+                            + new String(indexKey, StandardCharsets.UTF_8));
         } catch (RocksDBException e) {
             throw new IOException("idempotency-index lookup failed", e);
         }
+    }
+
+    /** Build the {@code "idem:<hex(token)>"} key bytes — single source of truth for key shape. */
+    private static byte[] idemIndexKey(byte[] idempotencyToken) {
+        return ("idem:" + java.util.HexFormat.of().formatHex(idempotencyToken))
+                .getBytes(StandardCharsets.UTF_8);
+    }
+
+    /** Idem-index value : 8-byte BE HLC prefix + 32-byte event hash. New v0.4-hardening shape. */
+    private static byte[] idemIndexValue(long hlc, EventHash hash) {
+        byte[] v = new byte[40];
+        for (int i = 7; i >= 0; i--) {
+            v[i] = (byte) (hlc & 0xff);
+            hlc >>>= 8;
+        }
+        byte[] hashBytes = hash.toByteArray();
+        System.arraycopy(hashBytes, 0, v, 8, 32);
+        return v;
+    }
+
+    /**
+     * TD-016 GC — delete idempotency-index entries whose recorded HLC is older than
+     * {@code retentionMillis} milliseconds before now (system wall-clock millis). Returns the
+     * number of entries pruned.
+     *
+     * <p><strong>Safety contract.</strong> Conservative on the boundary : an entry is deleted
+     * ONLY if {@code now - entryHlc > retentionMillis} (strictly greater). Equality keeps the
+     * entry. Legacy 32-byte entries (pre-hardening) are NEVER deleted — their age is unknown
+     * and prematurely deleting them would reopen the duplicate window for tokens still in
+     * the upstream replay horizon.
+     *
+     * <p><strong>Concurrency.</strong> The scan phase runs WITHOUT the writer lock to keep
+     * ingestion responsive ; RocksDB iterators take an internal snapshot and are unaffected
+     * by concurrent writes. The delete phase runs under {@code synchronized(this)} via a
+     * WriteBatch + WriteOptions.setSync(true) so the deletes are durable before return and
+     * cannot interleave with a new write to the same key (which would race the dedup gate).
+     *
+     * <p><strong>Preimage statement.</strong> NOT touched. The dedup index is a side-effect
+     * for dedup gating only ; deleting entries does not affect any signed event bytes.
+     */
+    public long pruneIdemIndex(long retentionMillis) throws IOException {
+        if (retentionMillis < 0) {
+            throw new IllegalArgumentException("retentionMillis must be >= 0");
+        }
+        long cutoff = System.currentTimeMillis() - retentionMillis;
+        // Scan phase : collect keys to delete. No lock — iterators see a snapshot.
+        List<byte[]> toDelete = new ArrayList<>();
+        try (RocksIterator it = eventLog.newIterator()) {
+            byte[] prefix = "idem:".getBytes(StandardCharsets.UTF_8);
+            it.seek(prefix);
+            while (it.isValid()) {
+                byte[] key = it.key();
+                if (key.length < prefix.length || !startsWith(key, prefix)) {
+                    break; // moved past the idem: prefix
+                }
+                byte[] value = it.value();
+                if (value.length == 40) {
+                    long entryHlc = 0;
+                    for (int i = 0; i < 8; i++) {
+                        entryHlc = (entryHlc << 8) | (value[i] & 0xff);
+                    }
+                    if (entryHlc < cutoff) {
+                        toDelete.add(key.clone());
+                    }
+                }
+                // 32-byte legacy entries : never collected (unknown age).
+                it.next();
+            }
+        }
+        if (toDelete.isEmpty()) {
+            return 0L;
+        }
+        // Delete phase : under the writer lock, durable.
+        synchronized (this) {
+            try (WriteBatch batch = new WriteBatch();
+                    WriteOptions opts = new WriteOptions().setSync(true)) {
+                for (byte[] key : toDelete) {
+                    batch.delete(key);
+                }
+                eventLog.write(opts, batch);
+            } catch (RocksDBException e) {
+                throw new IOException("idempotency-index GC delete failed", e);
+            }
+        }
+        return toDelete.size();
+    }
+
+    private static boolean startsWith(byte[] arr, byte[] prefix) {
+        if (arr.length < prefix.length) return false;
+        for (int i = 0; i < prefix.length; i++) {
+            if (arr[i] != prefix[i]) return false;
+        }
+        return true;
     }
 
     @Override
@@ -382,10 +496,11 @@ public final class RocksDbProducerContext implements ProducerContext {
                 WriteOptions writeOpts = new WriteOptions().setSync(true)) {
             batch.put(key, payload);
             if (idempotencyToken != null && idempotencyToken.length > 0) {
-                byte[] idemKey = ("idem:"
-                        + java.util.HexFormat.of().formatHex(idempotencyToken))
-                        .getBytes(StandardCharsets.UTF_8);
-                batch.put(idemKey, hash.toByteArray());
+                // v0.4-hardening : value = [8-byte-BE-hlc][32-byte-hash] (40 bytes total).
+                // The hlc lets pruneIdemIndex GC entries older than the operator's retention
+                // window (TD-016). lookupIdemIndex transparently handles both 40-byte
+                // hardened and 32-byte legacy values, so this change is backwards-compatible.
+                batch.put(idemIndexKey(idempotencyToken), idemIndexValue(hlc, hash));
             }
             eventLog.write(writeOpts, batch);
         } catch (RocksDBException e) {
