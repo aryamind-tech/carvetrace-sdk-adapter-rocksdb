@@ -49,6 +49,8 @@ import org.rocksdb.Options;
 import org.rocksdb.RocksDB;
 import org.rocksdb.RocksDBException;
 import org.rocksdb.RocksIterator;
+import org.rocksdb.WriteBatch;
+import org.rocksdb.WriteOptions;
 
 /**
  * Concrete RocksDB-backed {@link ProducerContext} implementation for CarveTrace v0. Wraps
@@ -68,7 +70,14 @@ import org.rocksdb.RocksIterator;
  *       per write, with the writer-side guard that HLC is strictly greater than the previous head's
  *       HLC (the §3.3 §5 monotonicity contract).</li>
  *   <li>No replication coordinator — single-node only.</li>
- *   <li>No idempotency-token deduplication — caller is responsible for not retrying after success.</li>
+ *   <li>Idempotency-token deduplication IS supported (v0.4 service-mode foundation). When a
+ *       non-empty {@code idempotencyToken} is passed to {@code writeEvent}, the index is
+ *       checked BEFORE the chain extension : a hit returns {@link WriteResult.Deduplicated}
+ *       without appending. Atomicity of (event payload, idem-index entry) is guaranteed by a
+ *       single RocksDB {@link WriteBatch} on the event log, written with
+ *       {@code WriteOptions.setSync(true)} so the WAL is fsync'd before {@code writeEvent}
+ *       returns — restart-survival is therefore enforced. Null or zero-length tokens skip the
+ *       dedup gate entirely (two tokenless writes produce two distinct events).</li>
  * </ul>
  *
  * <p>The chain envelope ({@link CarveEvent}) and the canonical preimage ({@link HashComputer})
@@ -217,7 +226,7 @@ public final class RocksDbProducerContext implements ProducerContext {
     @Override
     public synchronized WriteResult writeEvent(
             byte[] payload, byte[] schemaHash, List<EventHash> intendedAfter) throws IOException {
-        return doWriteInternal(payload, schemaHash, intendedAfter);
+        return doWriteInternal(payload, schemaHash, intendedAfter, null);
     }
 
     @Override
@@ -235,12 +244,23 @@ public final class RocksDbProducerContext implements ProducerContext {
             byte[] idempotencyToken) throws IOException {
         // eventType is metadata only — captured in a side index for F-STORE-QUERY-1 retrieval,
         // does NOT modify the canonical preimage.
-        // idempotencyToken is also out-of-preimage — v0.1.1 captures it in a side index for
-        // future dedup support but does not yet return WriteResult.Deduplicated. The CRITICAL
-        // invariant fixed here vs the v0.1 bug : idempotencyToken is NEVER passed into
-        // HashComputer.preimage(...). Doing so would conflate the dedup key with the schema
-        // descriptor and silently change the event's canonical hash.
-        WriteResult result = doWriteInternal(payload, schemaHash, intendedAfter);
+        // idempotencyToken is also out-of-preimage : NEVER passed into HashComputer.preimage(...).
+        // Doing so would conflate the dedup key with the schema descriptor and silently change the
+        // event's canonical hash (the v0.1 Issue 12.4 bug).
+        //
+        // DEDUP GATE (v0.4 service-mode) : if a non-empty token is supplied AND it is already
+        // recorded in the idem-index, return WriteResult.Deduplicated WITHOUT appending. Null or
+        // zero-length tokens skip the gate (two tokenless writes MUST yield two distinct events).
+        if (idempotencyToken != null && idempotencyToken.length > 0) {
+            EventHash existing = lookupIdemIndex(idempotencyToken);
+            if (existing != null) {
+                return new WriteResult.Deduplicated(existing);
+            }
+        }
+        // Token absent (skip dedup) or token miss (new write). The atomic write of
+        // (event payload, idem-index entry) is performed inside doWriteInternal via a
+        // single RocksDB WriteBatch with sync=true.
+        WriteResult result = doWriteInternal(payload, schemaHash, intendedAfter, idempotencyToken);
         if (!(result instanceof WriteResult.Written w)) {
             return result;
         }
@@ -259,18 +279,27 @@ public final class RocksDbProducerContext implements ProducerContext {
                 throw new IOException("event-type index put failed", e);
             }
         }
-        if (idempotencyToken != null && idempotencyToken.length > 0) {
-            try {
-                // Side index : idem:<hex(token)> -> event hash. v0.1.1 stores it but doesn't
-                // yet act on it on subsequent writes ; full dedup logic is a future work order.
-                byte[] indexKey = ("idem:" + java.util.HexFormat.of().formatHex(idempotencyToken))
-                        .getBytes(StandardCharsets.UTF_8);
-                eventLog.put(indexKey, w.event().hash().toByteArray());
-            } catch (RocksDBException e) {
-                throw new IOException("idempotency-token index put failed", e);
-            }
-        }
         return result;
+    }
+
+    /**
+     * Pre-write dedup-index lookup. Returns the previously-written event hash for this token, or
+     * {@code null} if the token has never been used. Reads from the same RocksDB instance the
+     * event payloads live in so the lookup sees writes that have been WAL-fsync'd (sync=true)
+     * during the prior {@code doWriteInternal} batch.
+     */
+    private EventHash lookupIdemIndex(byte[] idempotencyToken) throws IOException {
+        byte[] indexKey = ("idem:" + java.util.HexFormat.of().formatHex(idempotencyToken))
+                .getBytes(StandardCharsets.UTF_8);
+        try {
+            byte[] value = eventLog.get(indexKey);
+            if (value == null) {
+                return null;
+            }
+            return new EventHash(value);
+        } catch (RocksDBException e) {
+            throw new IOException("idempotency-index lookup failed", e);
+        }
     }
 
     @Override
@@ -281,16 +310,18 @@ public final class RocksDbProducerContext implements ProducerContext {
         // v0 : serialise the ContentRef as its hash bytes — the chain stores the reference,
         // not the content. Production-grade encoding would use the protobuf ContentRef wire format.
         byte[] payload = contentRef.toString().getBytes(StandardCharsets.UTF_8);
-        return doWriteInternal(payload, schemaHash, intendedAfter);
+        return doWriteInternal(payload, schemaHash, intendedAfter, null);
     }
 
     private WriteResult doWriteInternal(
-            byte[] payload, byte[] schemaHash, List<EventHash> intendedAfter) throws IOException {
+            byte[] payload, byte[] schemaHash, List<EventHash> intendedAfter,
+            byte[] idempotencyToken) throws IOException {
         // v0.2.1 — wrap the write path with a Timer.Sample so we record latency on both
         // success and failure. Counters increment only after the operation classifies.
         Timer.Sample sample = Timer.start();
         try {
-            WriteResult result = doWriteInternalUntimed(payload, schemaHash, intendedAfter);
+            WriteResult result =
+                    doWriteInternalUntimed(payload, schemaHash, intendedAfter, idempotencyToken);
             sample.stop(writeEventTimer);
             eventsWrittenCounter.increment();
             return result;
@@ -302,7 +333,8 @@ public final class RocksDbProducerContext implements ProducerContext {
     }
 
     private WriteResult doWriteInternalUntimed(
-            byte[] payload, byte[] schemaHash, List<EventHash> intendedAfter) throws IOException {
+            byte[] payload, byte[] schemaHash, List<EventHash> intendedAfter,
+            byte[] idempotencyToken) throws IOException {
         Objects.requireNonNull(payload, "payload");
         Objects.requireNonNull(schemaHash, "schemaHash");
         List<EventHash> intended = intendedAfter == null ? List.of() : List.copyOf(intendedAfter);
@@ -336,14 +368,33 @@ public final class RocksDbProducerContext implements ProducerContext {
         if (!swapped) {
             throw new IOException("concurrent chain extension detected — single-writer contract violated");
         }
+        byte[] key = makeEventKey(nextSeq);
+        // Atomic write of (event payload, idem-index entry) on the same RocksDB instance via
+        // a single WriteBatch. sync=true guarantees the WAL is fsync'd before this call returns —
+        // a process kill immediately after Written cannot leave the chain with an event-payload
+        // but no idem-index entry, which would let a redelivery slip through dedup at restart.
+        try (WriteBatch batch = new WriteBatch();
+                WriteOptions writeOpts = new WriteOptions().setSync(true)) {
+            batch.put(key, payload);
+            if (idempotencyToken != null && idempotencyToken.length > 0) {
+                byte[] idemKey = ("idem:"
+                        + java.util.HexFormat.of().formatHex(idempotencyToken))
+                        .getBytes(StandardCharsets.UTF_8);
+                batch.put(idemKey, hash.toByteArray());
+            }
+            eventLog.write(writeOpts, batch);
+        } catch (RocksDBException e) {
+            throw new IOException("event log write batch failed", e);
+        }
+        // v0.1.1 — also persist the FULL envelope so events() can replay real
+        // (hash, signature, schemaHash, hlc, intendedAfter) instead of fabricating them.
+        // The envelope log is a SEPARATE RocksDB instance, so it cannot share the WriteBatch
+        // above. This is a best-effort durability for replay — if it fails, the chain still
+        // has the event payload and (if a token was supplied) the idem-index entry.
         try {
-            byte[] key = makeEventKey(nextSeq);
-            eventLog.put(key, payload);
-            // v0.1.1 — also persist the FULL envelope so events() can replay real
-            // (hash, signature, schemaHash, hlc, intendedAfter) instead of fabricating them.
             envelopeLog.put(key, CarveEventEnvelopeCodec.encode(event));
         } catch (RocksDBException e) {
-            throw new IOException("event log put failed", e);
+            throw new IOException("envelope log put failed", e);
         }
         return new WriteResult.Written(event);
     }

@@ -97,6 +97,59 @@ class ChainReplayEndToEndTest {
     }
 
     @Test
+    void dedup_token_survives_crash_restart(@TempDir Path tmp) throws Exception {
+        // THE critical service-mode test : the chain's idempotency index is the source of truth
+        // for "where we were", NOT the broker offset. After an unclean restart (the case where a
+        // Kafka redelivery slips through after we wrote the chain but before the offset commit
+        // was durable), a retry with the SAME token MUST be recognised — no duplicate event.
+        //
+        // The test uses ctx.close() to flush+close — equivalent to a clean shutdown. The dedup
+        // gate's atomic WriteBatch with sync=true on the eventLog WAL provides the same
+        // durability guarantee on an unclean process kill : if Written returned, the idem-index
+        // entry is fsync'd.
+        KeyPairGenerator g = KeyPairGenerator.getInstance("EC");
+        g.initialize(new ECGenParameterSpec("secp256r1"));
+        KeyPair kp = g.generateKeyPair();
+
+        byte[] token = new byte[] {(byte) 0xAA, (byte) 0xBB, (byte) 0xCC};
+        EventHash firstHash;
+
+        // Session 1 : write with token, then "crash" (close the context).
+        try (RocksDbProducerContext ctx =
+                new RocksDbProducerContext("payments", 0, tmp, kp)) {
+            WriteResult first = ctx.writeEvent(
+                    "txn-123".getBytes(), "ai.inference", new byte[32], List.of(), token);
+            // Cast to Written to assert and capture the hash.
+            firstHash = ((WriteResult.Written) first).event().hash();
+        }
+
+        // Session 2 : reopen the same dir (post-"crash"). The idem-index entry must be on disk.
+        try (RocksDbProducerContext ctx =
+                new RocksDbProducerContext("payments", 0, tmp, kp)) {
+            WriteResult retry = ctx.writeEvent(
+                    "txn-123".getBytes(), "ai.inference", new byte[32], List.of(), token);
+
+            // After restart, the same-token retry must dedup, NOT append a new event.
+            if (!(retry instanceof WriteResult.Deduplicated dedup)) {
+                throw new AssertionError(
+                        "retry after restart with same token MUST return Deduplicated, got: "
+                                + retry);
+            }
+            assertEquals(firstHash, dedup.existingHash(),
+                    "Deduplicated points at the original event's hash");
+
+            // Chain still has only 1 event despite the replay.
+            int chainSize = 0;
+            for (var it = ctx.events(); it.hasNext(); ) {
+                it.next();
+                chainSize++;
+            }
+            assertEquals(1, chainSize,
+                    "only 1 event on chain after replay (the restart-survival contract)");
+        }
+    }
+
+    @Test
     void chain_head_progresses_monotonically_across_replay(@TempDir Path tmp) throws Exception {
         KeyPairGenerator g = KeyPairGenerator.getInstance("EC");
         g.initialize(new ECGenParameterSpec("secp256r1"));
