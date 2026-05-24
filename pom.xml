@@ -12,7 +12,7 @@
 
     <name>CarveTrace SDK :: Adapter — RocksDB</name>
     <description>
-        RocksDB adapter for CarveTrace. Implements the carvetrace-sdk-java-core
+        RocksDB adapter for CarveTrace. Implements the carvetrace-sdk-java
         EventSource / EventSink SPI. Apache 2.0.
     </description>
 
@@ -24,8 +24,8 @@
 
     <repositories>
         <repository>
-            <id>github-carvetrace-sdk-java-core</id>
-            <url>https://maven.pkg.github.com/aryamind-tech/carvetrace-sdk-java-core</url>
+            <id>github-carvetrace-sdk-java</id>
+            <url>https://maven.pkg.github.com/aryamind-tech/carvetrace-sdk-java</url>
             <snapshots><enabled>true</enabled></snapshots>
         </repository>
     </repositories>
@@ -33,7 +33,7 @@
     <dependencies>
         <dependency>
             <groupId>com.carvetrace</groupId>
-            <artifactId>carvetrace-sdk-java-core</artifactId>
+            <artifactId>carvetrace-sdk-java</artifactId>
             <version>${carvetrace.version}</version>
         </dependency>
         <dependency>
