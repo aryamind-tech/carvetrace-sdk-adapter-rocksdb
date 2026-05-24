@@ -111,6 +111,18 @@ public final class RocksDbProducerContext implements ProducerContext {
     private final Timer writeEventTimer;
     private final Counter writeEventErrorsCounter;
 
+    /**
+     * Caller-injected extractor for the payload-field side-index (Phase D.2). Default
+     * {@link IndexableFieldExtractor#NO_OP} preserves byte-identical behaviour with pre-D.2
+     * callers — the event preimage / hash / signature do not depend on this field. {@code
+     * volatile} so callers can swap the extractor between writes without locking.
+     *
+     * <p>Used in {@code doWriteInternalUntimed} after the hash is computed and BEFORE the
+     * WriteBatch closes — index puts ride in the same atomic batch as the payload + idem-index
+     * (non-negotiable per Phase D audit).
+     */
+    private volatile IndexableFieldExtractor payloadFieldExtractor = IndexableFieldExtractor.NO_OP;
+
     public RocksDbProducerContext(String producerId, int shardId, Path dataDir, KeyPair keyPair)
             throws IOException {
         this(producerId, shardId, dataDir, keyPair, Metrics.globalRegistry);
@@ -215,6 +227,18 @@ public final class RocksDbProducerContext implements ProducerContext {
     @Override public int shardId() { return shardId; }
     @Override public KeyPair keyPair() { return keyPair; }
     @Override public byte[] producerKeyFingerprint() { return producerKeyFingerprint.clone(); }
+
+    /**
+     * Phase D.2 — wire a payload-field extractor. The next {@code writeEvent} call will use it to
+     * populate the {@code idx:} side-index inside the same WriteBatch as the payload. Passing
+     * {@code null} resets to {@link IndexableFieldExtractor#NO_OP} (no index puts).
+     *
+     * <p>Safe to call between writes ; not safe to call concurrently with a write (the field is
+     * volatile but writeEvent is synchronized — change the extractor outside that lock).
+     */
+    public void setPayloadFieldExtractor(IndexableFieldExtractor extractor) {
+        this.payloadFieldExtractor = extractor == null ? IndexableFieldExtractor.NO_OP : extractor;
+    }
 
     @Override
     public EventHash currentHead() {
@@ -540,6 +564,25 @@ public final class RocksDbProducerContext implements ProducerContext {
         //     the same token re-writes rather than returning the orphan's phantom hash).
         // Self-healing chain. Preimage NOT touched — only the write ordering changes ; the
         // chain head's content (hash + seq + hlc) and the payload bytes are unchanged.
+        // Phase D.2 — payload-field side-index puts ride in the same atomic batch as the payload
+        // + idem-index. Computed AFTER the hash so the index key can carry it ; computed BEFORE
+        // opening the WriteBatch so a misbehaving extractor (e.g. throws despite the no-throw
+        // contract) crashes early and doesn't leave a half-built batch. With the default
+        // NO_OP extractor this is an empty list — byte-identical with pre-D.2.
+        List<IndexableFieldExtractor.IndexEntry> indexEntries;
+        try {
+            indexEntries = payloadFieldExtractor.extract(schemaHash, payload);
+            if (indexEntries == null) indexEntries = List.of();
+        } catch (RuntimeException e) {
+            // The contract says extractors MUST NOT throw. Surface the breach instead of writing
+            // an event without its index entries (which would leave an asymmetric chain).
+            throw new IOException(
+                    "payload-field extractor threw — "
+                            + payloadFieldExtractor.getClass().getName()
+                            + ": "
+                            + e.getMessage(),
+                    e);
+        }
         try (WriteBatch batch = new WriteBatch();
                 WriteOptions writeOpts = new WriteOptions().setSync(true)) {
             batch.put(key, payload);
@@ -549,6 +592,9 @@ public final class RocksDbProducerContext implements ProducerContext {
                 // lookupIdemIndex transparently handles 32-byte legacy, 40-byte H3-hardened,
                 // and 48-byte F1-hardened values — backwards-compatible across upgrades.
                 batch.put(idemIndexKey(idempotencyToken), idemIndexValue(hlc, nextSeq, hash));
+            }
+            for (IndexableFieldExtractor.IndexEntry entry : indexEntries) {
+                batch.put(payloadFieldIndexKey(schemaHash, entry, hlc, hash), hash.toByteArray());
             }
             eventLog.write(writeOpts, batch);
         } catch (RocksDBException e) {
@@ -574,6 +620,34 @@ public final class RocksDbProducerContext implements ProducerContext {
             throw new IOException("concurrent chain extension detected — single-writer contract violated");
         }
         return new WriteResult.Written(event);
+    }
+
+    /**
+     * Build the RocksDB key for one payload-field index entry. Format mirrors what readers in
+     * other modules expect :
+     *
+     * <pre>
+     *   idx:&lt;schema_hash_hex&gt;:&lt;field&gt;:&lt;lowercase_value&gt;:&lt;hlc&gt;:&lt;event_hash_hex&gt;
+     * </pre>
+     *
+     * The value is lowercased here (write side) AND on the read side (case-insensitive lookup).
+     * HLC included so prefix-range scans return events in HLC-ascending order without a
+     * secondary sort.
+     */
+    private static byte[] payloadFieldIndexKey(
+            byte[] schemaHash, IndexableFieldExtractor.IndexEntry entry, long hlc, EventHash hash) {
+        String key =
+                "idx:"
+                        + java.util.HexFormat.of().formatHex(schemaHash)
+                        + ":"
+                        + entry.field()
+                        + ":"
+                        + entry.value().toLowerCase()
+                        + ":"
+                        + hlc
+                        + ":"
+                        + java.util.HexFormat.of().formatHex(hash.toByteArray());
+        return key.getBytes(StandardCharsets.UTF_8);
     }
 
     private byte[] makeEventKey(long seq) {
