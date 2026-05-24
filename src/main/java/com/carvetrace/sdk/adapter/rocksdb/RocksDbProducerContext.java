@@ -623,6 +623,75 @@ public final class RocksDbProducerContext implements ProducerContext {
     }
 
     /**
+     * Phase D.3 — backfill the payload-field side-index for events that pre-date the writer
+     * hook. Walks the existing envelope log via {@link #events()} ; for each event, calls
+     * the supplied extractor and writes the resulting {@code idx:} keys directly to the
+     * eventLog. Idempotent : re-running on an already-indexed chain overwrites the same keys
+     * with the same values (no-op at the engine level).
+     *
+     * <p>This is a one-shot migration helper, NOT the normal write path. The normal path is
+     * {@link #writeEvent} which atomically packs the index puts into the same WriteBatch as
+     * the payload. Backfill uses a separate per-event WriteBatch (atomic per event) because
+     * there's no payload to bundle with — the envelope already exists.
+     *
+     * <p>Returns the number of events for which the extractor emitted at least one entry.
+     * Events whose schema is unknown to the extractor (or whose extract() returned empty)
+     * pass through without contributing.
+     */
+    public synchronized long backfillPayloadFieldIndex(IndexableFieldExtractor extractor)
+            throws IOException {
+        Objects.requireNonNull(extractor, "extractor");
+        long indexedEvents = 0;
+        for (Iterator<CarveEvent> it = events(); it.hasNext(); ) {
+            CarveEvent ev = it.next();
+            List<IndexableFieldExtractor.IndexEntry> entries;
+            try {
+                entries = extractor.extract(ev.schemaHash(), ev.payload());
+                if (entries == null || entries.isEmpty()) continue;
+            } catch (RuntimeException e) {
+                throw new IOException(
+                        "payload-field extractor threw during backfill at hash="
+                                + java.util.HexFormat.of().formatHex(ev.hash().toByteArray())
+                                + ": "
+                                + e.getMessage(),
+                        e);
+            }
+            try (WriteBatch batch = new WriteBatch();
+                    WriteOptions opts = new WriteOptions().setSync(true)) {
+                for (IndexableFieldExtractor.IndexEntry entry : entries) {
+                    batch.put(
+                            payloadFieldIndexKey(ev.schemaHash(), entry, ev.hlc(), ev.hash()),
+                            ev.hash().toByteArray());
+                }
+                eventLog.write(opts, batch);
+            } catch (RocksDBException e) {
+                throw new IOException("backfill batch write failed", e);
+            }
+            indexedEvents++;
+        }
+        return indexedEvents;
+    }
+
+    /**
+     * Quick check — does the {@code idx:} namespace already contain at least one key ? Callers
+     * use this to short-circuit a redundant backfill (idempotent walk is fast on 30 events,
+     * but on 100k events the walk is several seconds — better to skip when not needed).
+     */
+    public boolean hasAnyPayloadFieldIndexEntry() {
+        byte[] prefix = "idx:".getBytes(StandardCharsets.UTF_8);
+        try (RocksIterator it = eventLog.newIterator()) {
+            it.seek(prefix);
+            if (!it.isValid()) return false;
+            byte[] key = it.key();
+            if (key.length < prefix.length) return false;
+            for (int i = 0; i < prefix.length; i++) {
+                if (key[i] != prefix[i]) return false;
+            }
+            return true;
+        }
+    }
+
+    /**
      * Build the RocksDB key for one payload-field index entry. Format mirrors what readers in
      * other modules expect :
      *

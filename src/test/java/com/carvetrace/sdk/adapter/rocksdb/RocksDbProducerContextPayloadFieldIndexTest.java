@@ -188,6 +188,67 @@ class RocksDbProducerContextPayloadFieldIndexTest {
     }
 
     @Test
+    void backfill_indexes_pre_existing_events(@TempDir Path tmp) throws IOException {
+        // Write 3 events with NO_OP first (pre-D.2-equivalent state — no idx: keys).
+        try (RocksDbProducerContext ctx = new RocksDbProducerContext("p", 0, tmp, kp)) {
+            ctx.writeEvent("p1".getBytes(), SCHEMA_HASH, List.of());
+            ctx.writeEvent("p2".getBytes(), SCHEMA_HASH, List.of());
+            ctx.writeEvent("p3".getBytes(), SCHEMA_HASH, List.of());
+        }
+        assertEquals(0, countKeysWithPrefix(tmp, "idx:"), "no idx: keys before backfill");
+        // Now backfill with an extractor that emits 1 entry per event.
+        try (RocksDbProducerContext ctx = new RocksDbProducerContext("p", 0, tmp, kp)) {
+            assertFalse(ctx.hasAnyPayloadFieldIndexEntry(), "index empty before backfill");
+            long indexed =
+                    ctx.backfillPayloadFieldIndex(
+                            (schema, payload) ->
+                                    List.of(
+                                            new IndexableFieldExtractor.IndexEntry(
+                                                    "model_id", "Bart")));
+            assertEquals(3, indexed, "3 events indexed");
+            assertTrue(ctx.hasAnyPayloadFieldIndexEntry(), "index populated");
+        }
+        assertEquals(3, countKeysWithPrefix(tmp, "idx:"), "1 idx: key per event");
+    }
+
+    @Test
+    void backfill_is_idempotent(@TempDir Path tmp) throws IOException {
+        IndexableFieldExtractor extractor =
+                (schema, payload) ->
+                        List.of(new IndexableFieldExtractor.IndexEntry("model_id", "Bart"));
+        try (RocksDbProducerContext ctx = new RocksDbProducerContext("p", 0, tmp, kp)) {
+            ctx.writeEvent("p1".getBytes(), SCHEMA_HASH, List.of());
+            ctx.writeEvent("p2".getBytes(), SCHEMA_HASH, List.of());
+            long first = ctx.backfillPayloadFieldIndex(extractor);
+            long second = ctx.backfillPayloadFieldIndex(extractor);
+            assertEquals(2, first);
+            assertEquals(2, second);
+        }
+        // Same number of keys after two passes — overwriting with identical values is a no-op.
+        assertEquals(2, countKeysWithPrefix(tmp, "idx:"));
+    }
+
+    @Test
+    void backfill_skips_events_with_no_extracted_fields(@TempDir Path tmp) throws IOException {
+        try (RocksDbProducerContext ctx = new RocksDbProducerContext("p", 0, tmp, kp)) {
+            ctx.writeEvent("p1".getBytes(), SCHEMA_HASH, List.of());
+            ctx.writeEvent("p2".getBytes(), new byte[32], List.of());
+            // Extractor only knows SCHEMA_HASH ; the second event has the zero schemaHash.
+            long indexed =
+                    ctx.backfillPayloadFieldIndex(
+                            (schema, payload) -> {
+                                if (java.util.Arrays.equals(schema, SCHEMA_HASH)) {
+                                    return List.of(
+                                            new IndexableFieldExtractor.IndexEntry("model_id", "X"));
+                                }
+                                return List.of();
+                            });
+            assertEquals(1, indexed, "only the SCHEMA_HASH event indexed");
+        }
+        assertEquals(1, countKeysWithPrefix(tmp, "idx:"));
+    }
+
+    @Test
     void setting_null_extractor_resets_to_NO_OP(@TempDir Path tmp) throws IOException {
         IndexableFieldExtractor wired =
                 (schema, payload) ->
